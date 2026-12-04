@@ -140,13 +140,13 @@ fn tick_trees(
         let tick_result = bt.tick(&mut commands, &tick_ctx);
         match tick_result {
             BehaveNodeStatus::AwaitingTrigger => {
-                commands.entity(bt_entity).insert(BehaveAwaitingTrigger);
+                commands.entity(bt_entity).try_insert(BehaveAwaitingTrigger);
             }
             BehaveNodeStatus::Success => {
-                commands.entity(bt_entity).insert(BehaveFinished(true));
+                commands.entity(bt_entity).try_insert(BehaveFinished(true));
             }
             BehaveNodeStatus::Failure => {
-                commands.entity(bt_entity).insert(BehaveFinished(false));
+                commands.entity(bt_entity).try_insert(BehaveFinished(false));
             }
             BehaveNodeStatus::RunningTimer => {}
             BehaveNodeStatus::Running => {}
@@ -215,13 +215,13 @@ fn tick_trees_sync(
             let tick_result = bt.tick(&mut commands, &tick_ctx);
             match tick_result {
                 BehaveNodeStatus::AwaitingTrigger => {
-                    commands.entity(bt_entity).insert(BehaveAwaitingTrigger);
+                    commands.entity(bt_entity).try_insert(BehaveAwaitingTrigger);
                 }
                 BehaveNodeStatus::Success => {
-                    commands.entity(bt_entity).insert(BehaveFinished(true));
+                    commands.entity(bt_entity).try_insert(BehaveFinished(true));
                 }
                 BehaveNodeStatus::Failure => {
-                    commands.entity(bt_entity).insert(BehaveFinished(false));
+                    commands.entity(bt_entity).try_insert(BehaveFinished(false));
                 }
                 BehaveNodeStatus::RunningTimer => {}
                 BehaveNodeStatus::Running => {}
