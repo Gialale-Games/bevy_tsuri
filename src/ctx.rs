@@ -158,7 +158,7 @@ fn on_behave_status_report(
     // remove the waiting trigger component, so the tree will be ticked next time.
     commands
         .entity(ctx.bt_entity)
-        .remove::<BehaveAwaitingTrigger>();
+        .try_remove::<BehaveAwaitingTrigger>();
     let task_entity = match trigger.event() {
         BehaveStatusReport::Success(ctx) => bt.set_node_result(ctx, true),
         BehaveStatusReport::Failure(ctx) => bt.set_node_result(ctx, false),
