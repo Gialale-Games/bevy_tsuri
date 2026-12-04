@@ -593,6 +593,7 @@ https://github.com/user-attachments/assets/ef4f0539-0b4d-4d57-9516-a39783de140f
 
 | bevy_tsuri | bevy |
 | ---------- | ---- |
+| 0.4        | 0.20 |
 | 0.3        | 0.20 |
 | 0.2        | 0.18 |
 | 0.1        | 0.17 |
