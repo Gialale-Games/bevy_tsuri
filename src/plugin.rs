@@ -1,5 +1,5 @@
 use crate::{
-    BehaveNode, BehaveNodeStatus, EntityTaskStatus, TriggerTaskStatus,
+    BehaveNode, BehaveNodeStatus, EntityTaskStatus, NodeKind, TriggerTaskStatus,
     behave_trigger::{DynamicTrigger, DynamicTriggerCommand},
     prelude::*,
     tick_node,
@@ -388,8 +388,8 @@ impl BehaveTree {
         let node_id = ctx.task_node();
         let mut node = self.tree.get_mut(node_id).unwrap();
         let val = node.value();
-        match val {
-            BehaveNode::DynamicEntity { task_status, .. } if ctx.is_for_entity() => {
+        match &mut val.kind {
+            NodeKind::DynamicEntity { task_status, .. } if ctx.is_for_entity() => {
                 // extract the entity that was running this node, so we can despawn it
                 let task_entity = match task_status {
                     EntityTaskStatus::Started(e) => Some(*e),
@@ -407,7 +407,7 @@ impl BehaveTree {
                 *task_status = EntityTaskStatus::Complete(success);
                 task_entity
             }
-            BehaveNode::TriggerReq { task_status, .. } => {
+            NodeKind::TriggerReq { task_status, .. } => {
                 if self.logging {
                     debug!(
                         "Setting conditional task for {node_id:?} success to {:?}",
