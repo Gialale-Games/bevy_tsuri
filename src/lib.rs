@@ -87,6 +87,8 @@ pub enum Behave {
     TriggerReq(DynamicTrigger),
     /// Loops forever
     Forever,
+    /// Runs its child again each time it succeeds, and succeeds once it fails.
+    RepeatUntilFailure,
 }
 
 impl std::fmt::Display for Behave {
@@ -101,6 +103,7 @@ impl std::fmt::Display for Behave {
             Behave::AlwaysFail => write!(f, "AlwaysFail"),
             Behave::TriggerReq(t) => write!(f, "Trigger({})", t.type_name()),
             Behave::Forever => write!(f, "Forever"),
+            Behave::RepeatUntilFailure => write!(f, "RepeatUntilFailure"),
         }
     }
 }
@@ -139,6 +142,7 @@ impl Behave {
             Behave::Sequence => 0..=usize::MAX,
             Behave::Fallback => 0..=usize::MAX,
             Behave::Forever => 1..=usize::MAX,
+            Behave::RepeatUntilFailure => 1..=1,
             Behave::Invert => 1..=1,
             // Task nodes have no children:
             Behave::Wait(_) => 0..=0,
@@ -190,6 +194,9 @@ pub(crate) enum BehaveNode {
         task_status: TriggerTaskStatus,
         trigger: DynamicTrigger,
     },
+    RepeatUntilFailure {
+        status: Option<BehaveNodeStatus>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +225,7 @@ impl BehaveNode {
             BehaveNode::Invert { status } => status,
             BehaveNode::AlwaysSucceed { status } => status,
             BehaveNode::AlwaysFail { status } => status,
+            BehaveNode::RepeatUntilFailure { status } => status,
         }
     }
     fn status_mut(&mut self) -> &mut Option<BehaveNodeStatus> {
@@ -231,6 +239,7 @@ impl BehaveNode {
             BehaveNode::Invert { status } => status,
             BehaveNode::AlwaysSucceed { status } => status,
             BehaveNode::AlwaysFail { status } => status,
+            BehaveNode::RepeatUntilFailure { status } => status,
         }
     }
 }
@@ -248,6 +257,7 @@ impl std::fmt::Display for BehaveNode {
             BehaveNode::Invert { .. } => write!(f, "Invert")?,
             BehaveNode::AlwaysSucceed { .. } => write!(f, "AlwaysSucceed")?,
             BehaveNode::AlwaysFail { .. } => write!(f, "AlwaysFail")?,
+            BehaveNode::RepeatUntilFailure { .. } => write!(f, "RepeatUntilFailure")?,
         }
         match self.status() {
             Some(BehaveNodeStatus::Success) => write!(f, " --> ✅"),
@@ -304,6 +314,9 @@ impl BehaveNode {
             BehaveNode::AlwaysFail { status } => {
                 *status = None;
             }
+            BehaveNode::RepeatUntilFailure { status } => {
+                *status = None;
+            }
         }
     }
     pub(crate) fn new(behave: Behave) -> Self {
@@ -333,6 +346,7 @@ impl BehaveNode {
             Behave::Invert => Self::Invert { status: None },
             Behave::AlwaysSucceed => Self::AlwaysSucceed { status: None },
             Behave::AlwaysFail => Self::AlwaysFail { status: None },
+            Behave::RepeatUntilFailure => Self::RepeatUntilFailure { status: None },
         }
     }
 }
@@ -375,6 +389,20 @@ fn tick_node(
                 BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
                 other => other,
             }
+        }
+        RepeatUntilFailure { .. } => {
+            let Some(mut only_child) = n.first_child() else {
+                warn!("RepeatUntilFailure with no child, returning success anyway");
+                return BehaveNodeStatus::Success;
+            };
+            let res = match tick_node(&mut only_child, commands, tick_ctx) {
+                BehaveNodeStatus::Success => BehaveNodeStatus::PendingReset,
+                BehaveNodeStatus::Failure => BehaveNodeStatus::Success,
+                BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
+                other => other,
+            };
+            *n.value().status_mut() = Some(res);
+            res
         }
         TriggerReq {
             task_status: task_status @ TriggerTaskStatus::NotTriggered,
