@@ -87,6 +87,8 @@ pub enum Behave {
     TriggerReq(DynamicTrigger),
     /// Loops forever
     Forever,
+    /// Runs its child again each time it succeeds, and succeeds once it fails.
+    RepeatUntilFailure,
 }
 
 impl std::fmt::Display for Behave {
@@ -101,6 +103,7 @@ impl std::fmt::Display for Behave {
             Behave::AlwaysFail => write!(f, "AlwaysFail"),
             Behave::TriggerReq(t) => write!(f, "Trigger({})", t.type_name()),
             Behave::Forever => write!(f, "Forever"),
+            Behave::RepeatUntilFailure => write!(f, "RepeatUntilFailure"),
         }
     }
 }
@@ -139,6 +142,7 @@ impl Behave {
             Behave::Sequence => 0..=usize::MAX,
             Behave::Fallback => 0..=usize::MAX,
             Behave::Forever => 1..=usize::MAX,
+            Behave::RepeatUntilFailure => 1..=1,
             Behave::Invert => 1..=1,
             // Task nodes have no children:
             Behave::Wait(_) => 0..=0,
@@ -154,42 +158,37 @@ impl Behave {
 /// A state wraps the behaviour, and is the node in our internal tree representation of the behaviour tree
 /// One per Behave, with extra state bits.
 #[derive(Clone)]
-pub(crate) enum BehaveNode {
-    Forever {
-        status: Option<BehaveNodeStatus>,
-    },
+pub(crate) struct BehaveNode {
+    /// The result of this node so far, shared by every kind of node.
+    pub(crate) status: Option<BehaveNodeStatus>,
+    /// What kind of node this is, with any state of its own.
+    pub(crate) kind: NodeKind,
+}
+
+/// The per-kind data of a [`BehaveNode`]. Kinds with no state of their own are unit variants.
+#[derive(Clone)]
+pub(crate) enum NodeKind {
+    Forever,
     Wait {
         start_time: Option<f32>,
         secs_to_wait: f32,
-        status: Option<BehaveNodeStatus>,
     },
     DynamicEntity {
         // None until something spawned.
         task_status: EntityTaskStatus,
-        status: Option<BehaveNodeStatus>,
         bundle: DynamicBundel,
         name: Cow<'static, str>,
     },
-    SequenceFlow {
-        status: Option<BehaveNodeStatus>,
-    },
-    FallbackFlow {
-        status: Option<BehaveNodeStatus>,
-    },
-    Invert {
-        status: Option<BehaveNodeStatus>,
-    },
-    AlwaysSucceed {
-        status: Option<BehaveNodeStatus>,
-    },
-    AlwaysFail {
-        status: Option<BehaveNodeStatus>,
-    },
+    SequenceFlow,
+    FallbackFlow,
+    Invert,
+    AlwaysSucceed,
+    AlwaysFail,
     TriggerReq {
-        status: Option<BehaveNodeStatus>,
         task_status: TriggerTaskStatus,
         trigger: DynamicTrigger,
     },
+    RepeatUntilFailure,
 }
 
 #[derive(Clone, Debug)]
@@ -206,50 +205,22 @@ enum TriggerTaskStatus {
     Complete(bool),
 }
 
-impl BehaveNode {
-    fn status(&self) -> &Option<BehaveNodeStatus> {
-        match self {
-            BehaveNode::Forever { status } => status,
-            BehaveNode::TriggerReq { status, .. } => status,
-            BehaveNode::Wait { status, .. } => status,
-            BehaveNode::DynamicEntity { status, .. } => status,
-            BehaveNode::SequenceFlow { status } => status,
-            BehaveNode::FallbackFlow { status } => status,
-            BehaveNode::Invert { status } => status,
-            BehaveNode::AlwaysSucceed { status } => status,
-            BehaveNode::AlwaysFail { status } => status,
-        }
-    }
-    fn status_mut(&mut self) -> &mut Option<BehaveNodeStatus> {
-        match self {
-            BehaveNode::Forever { status } => status,
-            BehaveNode::TriggerReq { status, .. } => status,
-            BehaveNode::Wait { status, .. } => status,
-            BehaveNode::DynamicEntity { status, .. } => status,
-            BehaveNode::SequenceFlow { status } => status,
-            BehaveNode::FallbackFlow { status } => status,
-            BehaveNode::Invert { status } => status,
-            BehaveNode::AlwaysSucceed { status } => status,
-            BehaveNode::AlwaysFail { status } => status,
-        }
-    }
-}
-
 impl std::fmt::Display for BehaveNode {
     #[rustfmt::skip]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BehaveNode::Forever { .. } => write!(f, "Forever")?,
-            BehaveNode::TriggerReq { trigger, .. } => write!(f, "TriggerReq({})", trigger.type_name())?,
-            BehaveNode::Wait { secs_to_wait, .. } => write!(f, "Wait({secs_to_wait})")?,
-            BehaveNode::DynamicEntity {name, .. } => write!(f, "DynamicEntity({name})")?,
-            BehaveNode::SequenceFlow { .. } => write!(f, "SequenceFlow")?,
-            BehaveNode::FallbackFlow { .. } => write!(f, "FallbackFlow")?,
-            BehaveNode::Invert { .. } => write!(f, "Invert")?,
-            BehaveNode::AlwaysSucceed { .. } => write!(f, "AlwaysSucceed")?,
-            BehaveNode::AlwaysFail { .. } => write!(f, "AlwaysFail")?,
+        match &self.kind {
+            NodeKind::Forever => write!(f, "Forever")?,
+            NodeKind::TriggerReq { trigger, .. } => write!(f, "TriggerReq({})", trigger.type_name())?,
+            NodeKind::Wait { secs_to_wait, .. } => write!(f, "Wait({secs_to_wait})")?,
+            NodeKind::DynamicEntity {name, .. } => write!(f, "DynamicEntity({name})")?,
+            NodeKind::SequenceFlow => write!(f, "SequenceFlow")?,
+            NodeKind::FallbackFlow => write!(f, "FallbackFlow")?,
+            NodeKind::Invert => write!(f, "Invert")?,
+            NodeKind::AlwaysSucceed => write!(f, "AlwaysSucceed")?,
+            NodeKind::AlwaysFail => write!(f, "AlwaysFail")?,
+            NodeKind::RepeatUntilFailure => write!(f, "RepeatUntilFailure")?,
         }
-        match self.status() {
+        match self.status {
             Some(BehaveNodeStatus::Success) => write!(f, " --> ✅"),
             Some(BehaveNodeStatus::Failure) => write!(f, " --> ❌"),
             Some(BehaveNodeStatus::Running) => write!(f, " --> ⏳"),
@@ -263,77 +234,53 @@ impl std::fmt::Display for BehaveNode {
 
 impl BehaveNode {
     pub(crate) fn reset(&mut self) {
-        match self {
-            BehaveNode::Forever { status } => {
-                *status = None;
-            }
-            BehaveNode::TriggerReq {
-                status,
-                task_status,
-                ..
-            } => {
-                *status = None;
+        self.status = None;
+        match &mut self.kind {
+            NodeKind::TriggerReq { task_status, .. } => {
                 *task_status = TriggerTaskStatus::NotTriggered;
             }
-            BehaveNode::Wait {
-                status, start_time, ..
-            } => {
-                *status = None;
+            NodeKind::Wait { start_time, .. } => {
                 *start_time = None;
             }
-            BehaveNode::DynamicEntity {
-                status,
-                task_status,
-                ..
-            } => {
-                *status = None;
+            NodeKind::DynamicEntity { task_status, .. } => {
                 *task_status = EntityTaskStatus::NotStarted;
             }
-            BehaveNode::SequenceFlow { status } => {
-                *status = None;
-            }
-            BehaveNode::FallbackFlow { status } => {
-                *status = None;
-            }
-            BehaveNode::Invert { status } => {
-                *status = None;
-            }
-            BehaveNode::AlwaysSucceed { status } => {
-                *status = None;
-            }
-            BehaveNode::AlwaysFail { status } => {
-                *status = None;
-            }
+            NodeKind::Forever
+            | NodeKind::SequenceFlow
+            | NodeKind::FallbackFlow
+            | NodeKind::Invert
+            | NodeKind::AlwaysSucceed
+            | NodeKind::AlwaysFail
+            | NodeKind::RepeatUntilFailure => {}
         }
     }
     pub(crate) fn new(behave: Behave) -> Self {
-        match behave {
-            Behave::Forever => Self::Forever { status: None },
-            Behave::TriggerReq(trig_fn) => Self::TriggerReq {
-                status: None,
+        let kind = match behave {
+            Behave::Forever => NodeKind::Forever,
+            Behave::TriggerReq(trig_fn) => NodeKind::TriggerReq {
                 task_status: TriggerTaskStatus::NotTriggered,
                 trigger: trig_fn,
             },
-            Behave::Wait(secs_to_wait) => Self::Wait {
+            Behave::Wait(secs_to_wait) => NodeKind::Wait {
                 start_time: None,
                 secs_to_wait,
-                status: None,
             },
             Behave::DynamicEntity {
                 name,
                 dynamic_bundel: bundle,
-            } => Self::DynamicEntity {
+            } => NodeKind::DynamicEntity {
                 task_status: EntityTaskStatus::NotStarted,
-                status: None,
                 bundle,
                 name,
             },
-            Behave::Sequence => Self::SequenceFlow { status: None },
-            Behave::Fallback => Self::FallbackFlow { status: None },
-            Behave::Invert => Self::Invert { status: None },
-            Behave::AlwaysSucceed => Self::AlwaysSucceed { status: None },
-            Behave::AlwaysFail => Self::AlwaysFail { status: None },
-        }
+            Behave::Sequence => NodeKind::SequenceFlow,
+            Behave::Fallback => NodeKind::FallbackFlow,
+            Behave::Invert => NodeKind::Invert,
+            Behave::AlwaysSucceed => NodeKind::AlwaysSucceed,
+            Behave::AlwaysFail => NodeKind::AlwaysFail,
+            Behave::RepeatUntilFailure => NodeKind::RepeatUntilFailure,
+        };
+        Self { status: None, kind }
     }
 }
 
@@ -346,22 +293,23 @@ fn tick_node(
     commands: &mut Commands,
     tick_ctx: &TickCtx,
 ) -> BehaveNodeStatus {
-    use BehaveNode::*;
+    use NodeKind::*;
     // short circuit nodes that have already got a result
-    let reset_needed = match n.value().status() {
+    let reset_needed = match n.value().status {
         Some(BehaveNodeStatus::Success) => return BehaveNodeStatus::Success,
         Some(BehaveNodeStatus::Failure) => return BehaveNodeStatus::Failure,
         Some(BehaveNodeStatus::PendingReset) => true,
         _ => false,
     };
     if reset_needed {
-        *n.value().status_mut() = Some(BehaveNodeStatus::Running);
+        n.value().status = Some(BehaveNodeStatus::Running);
         reset_descendants(n);
     }
     let task_node = n.id();
-    match n.value() {
-        Forever { .. } => {
-            *n.value().status_mut() = Some(BehaveNodeStatus::Running);
+    let BehaveNode { status, kind } = n.value();
+    match kind {
+        Forever => {
+            n.value().status = Some(BehaveNodeStatus::Running);
             let mut only_child = n.first_child().expect("Forever nodes must have a child");
             if only_child.has_siblings() {
                 panic!("Forever nodes must have a single child, not multiple children");
@@ -369,16 +317,29 @@ fn tick_node(
             match tick_node(&mut only_child, commands, tick_ctx) {
                 // if our child node completes, reset next tick so we can run it again
                 BehaveNodeStatus::Success | BehaveNodeStatus::Failure => {
-                    *n.value().status_mut() = Some(BehaveNodeStatus::PendingReset);
+                    n.value().status = Some(BehaveNodeStatus::PendingReset);
                     BehaveNodeStatus::PendingReset
                 }
                 BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
                 other => other,
             }
         }
+        RepeatUntilFailure => {
+            let Some(mut only_child) = n.first_child() else {
+                warn!("RepeatUntilFailure with no child, returning success anyway");
+                return BehaveNodeStatus::Success;
+            };
+            let res = match tick_node(&mut only_child, commands, tick_ctx) {
+                BehaveNodeStatus::Success => BehaveNodeStatus::PendingReset,
+                BehaveNodeStatus::Failure => BehaveNodeStatus::Success,
+                BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
+                other => other,
+            };
+            n.value().status = Some(res);
+            res
+        }
         TriggerReq {
             task_status: task_status @ TriggerTaskStatus::NotTriggered,
-            status,
             trigger,
         } => {
             let ctx = BehaveCtx::new_for_trigger(task_node, tick_ctx);
@@ -391,23 +352,23 @@ fn tick_node(
             BehaveNodeStatus::Running
         }
         #[rustfmt::skip]
-        TriggerReq {task_status: TriggerTaskStatus::Complete(true), status, ..} => {
+        TriggerReq {task_status: TriggerTaskStatus::Complete(true), ..} => {
             *status = Some(BehaveNodeStatus::Success);
             BehaveNodeStatus::Success
         }
         #[rustfmt::skip]
-        TriggerReq {task_status: TriggerTaskStatus::Complete(false), status, ..} => {
+        TriggerReq {task_status: TriggerTaskStatus::Complete(false), ..} => {
             *status = Some(BehaveNodeStatus::Failure);
             BehaveNodeStatus::Failure
         }
         // in this case, the trigger didn't report a result immediately, so we go into awaiting trigger mode.
         // this happens if the trigger hands the ctx off to another system to report the result later.
         #[rustfmt::skip]
-        TriggerReq {task_status: TriggerTaskStatus::Triggered, status, .. } => {
+        TriggerReq {task_status: TriggerTaskStatus::Triggered, .. } => {
             *status = Some(BehaveNodeStatus::AwaitingTrigger);
             BehaveNodeStatus::AwaitingTrigger
         }
-        Invert { .. } => {
+        Invert => {
             let mut only_child = n.first_child().expect("Invert nodes must have a child");
             if only_child.has_siblings() {
                 panic!("Invert nodes must have a single child, not multiple children");
@@ -418,24 +379,20 @@ fn tick_node(
                 BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
                 other => other,
             };
-            let Invert { status } = n.value() else {
-                unreachable!("Must be an Invert");
-            };
-            *status = Some(res);
+            n.value().status = Some(res);
             res
         }
-        AlwaysSucceed { status } => {
+        AlwaysSucceed => {
             *status = Some(BehaveNodeStatus::Success);
             BehaveNodeStatus::Success
         }
-        AlwaysFail { status } => {
+        AlwaysFail => {
             *status = Some(BehaveNodeStatus::Failure);
             BehaveNodeStatus::Failure
         }
         // start waiting
         Wait {
             start_time: start_time @ None,
-            status,
             ..
         } => {
             *start_time = Some(tick_ctx.elapsed_secs);
@@ -446,7 +403,6 @@ fn tick_node(
         Wait {
             start_time: Some(start_time),
             secs_to_wait,
-            status,
         } => {
             let elapsed = tick_ctx.elapsed_secs - *start_time;
             if elapsed > *secs_to_wait {
@@ -458,7 +414,6 @@ fn tick_node(
         // spawn a new entity for this task
         DynamicEntity {
             task_status: task_status @ EntityTaskStatus::NotStarted,
-            status,
             bundle,
             name: _,
         } => {
@@ -471,24 +426,24 @@ fn tick_node(
             BehaveNodeStatus::Running
         }
         #[rustfmt::skip]
-        DynamicEntity { task_status: EntityTaskStatus::Started(_), status: status @ Some(BehaveNodeStatus::Running), .. } => {
+        DynamicEntity { task_status: EntityTaskStatus::Started(_), .. } if *status == Some(BehaveNodeStatus::Running) => {
             *status = Some(BehaveNodeStatus::AwaitingTrigger);
             BehaveNodeStatus::AwaitingTrigger
         }
         #[rustfmt::skip]
         DynamicEntity{ task_status: EntityTaskStatus::Started(_), .. } => unreachable!("Short circuit should prevent this while AwaitingTrigger"),
         #[rustfmt::skip]
-        DynamicEntity {task_status: EntityTaskStatus::Complete(true), status, ..} => {
+        DynamicEntity {task_status: EntityTaskStatus::Complete(true), ..} => {
             *status = Some(BehaveNodeStatus::Success);
             BehaveNodeStatus::Success
         }
         #[rustfmt::skip]
-        DynamicEntity {task_status: EntityTaskStatus::Complete(false), status, ..} => {
+        DynamicEntity {task_status: EntityTaskStatus::Complete(false), ..} => {
             *status = Some(BehaveNodeStatus::Failure);
             BehaveNodeStatus::Failure
         }
         // don't bind any fields here because we need to mutably borrow the node again
-        SequenceFlow { .. } => {
+        SequenceFlow => {
             let Some(mut child) = n.first_child() else {
                 warn!("SequenceFlow with no children, returning success anyway");
                 return BehaveNodeStatus::Success;
@@ -517,14 +472,11 @@ fn tick_node(
                     }
                 }
             }
-            let SequenceFlow { status, .. } = n.value() else {
-                unreachable!("Must be a SequenceFlow");
-            };
-            *status = Some(final_status);
+            n.value().status = Some(final_status);
             final_status
         }
 
-        FallbackFlow { .. } => {
+        FallbackFlow => {
             let Some(mut child) = n.first_child() else {
                 warn!("FallbackFlow with no children, returning success anyway");
                 return BehaveNodeStatus::Success;
@@ -554,10 +506,7 @@ fn tick_node(
                     }
                 }
             }
-            let FallbackFlow { status, .. } = n.value() else {
-                unreachable!("Must be a FallbackFlow");
-            };
-            *status = Some(final_status);
+            n.value().status = Some(final_status);
             final_status
         }
     }

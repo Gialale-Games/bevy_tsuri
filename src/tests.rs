@@ -399,6 +399,152 @@ fn test_behave_interrupt_inverted() {
 }
 
 /// asserts the tree.to_string matches the expected string, accounting for whitespace/indentation
+mod control_flow {
+    use crate::prelude::*;
+    use bevy::prelude::*;
+
+    const UPDATES: usize = 60;
+
+    #[derive(Resource, Default)]
+    struct Log(Vec<&'static str>);
+
+    /// How many more times [`Condition`] succeeds before it fails.
+    #[derive(Resource)]
+    struct Budget(u32);
+
+    /// Logs "cond" and succeeds while [`Budget`] lasts.
+    #[derive(Clone)]
+    struct Condition;
+
+    /// Logs its name and reports the given result.
+    #[derive(Clone)]
+    struct Record(&'static str, bool);
+
+    /// A spawned task that logs "task" and succeeds after this many updates.
+    #[derive(Component, Clone)]
+    struct Task(u32);
+
+    fn on_condition(
+        t: On<BehaveTrigger<Condition>>,
+        mut budget: ResMut<Budget>,
+        mut log: ResMut<Log>,
+        mut commands: Commands,
+    ) {
+        log.0.push("cond");
+        if budget.0 > 0 {
+            budget.0 -= 1;
+            commands.trigger(t.ctx().success());
+        } else {
+            commands.trigger(t.ctx().failure());
+        }
+    }
+
+    fn on_record(t: On<BehaveTrigger<Record>>, mut log: ResMut<Log>, mut commands: Commands) {
+        let Record(name, success) = t.inner();
+        log.0.push(name);
+        if *success {
+            commands.trigger(t.ctx().success());
+        } else {
+            commands.trigger(t.ctx().failure());
+        }
+    }
+
+    fn tick_tasks(
+        mut tasks: Query<(&mut Task, &BehaveCtx)>,
+        mut log: ResMut<Log>,
+        mut commands: Commands,
+    ) {
+        for (mut task, ctx) in &mut tasks {
+            task.0 = task.0.saturating_sub(1);
+            if task.0 == 0 {
+                log.0.push("task");
+                commands.trigger(ctx.success());
+            }
+        }
+    }
+
+    /// Runs `tree` for a fixed number of updates and returns what it logged
+    /// and its result, if it finished.
+    fn run(tree: Tree<Behave>, budget: u32, sync: bool) -> (Vec<&'static str>, Option<bool>) {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let plugin = BehavePlugin::new(Update);
+        app.add_plugins(if sync {
+            plugin.with_synchronous()
+        } else {
+            plugin
+        });
+        app.init_resource::<Log>();
+        app.insert_resource(Budget(budget));
+        app.add_observer(on_condition);
+        app.add_observer(on_record);
+        app.add_systems(Update, tick_tasks.before(BehaveSet));
+        let tree = app.world_mut().spawn(BehaveTree::new(tree)).id();
+        for _ in 0..UPDATES {
+            app.update();
+        }
+        let finished = app.world().get::<BehaveFinished>(tree).map(|f| f.0);
+        let log = app.world_mut().remove_resource::<Log>().unwrap_or_default();
+        (log.0, finished)
+    }
+
+    fn repeat_spawned_task() -> Tree<Behave> {
+        behave! {
+            Behave::RepeatUntilFailure => {
+                Behave::Sequence => {
+                    Behave::trigger(Condition),
+                    Behave::spawn_named("Task", Task(2)),
+                    Behave::trigger(Record("body", true)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_until_failure_reruns_its_child_until_it_fails() {
+        for sync in [false, true] {
+            let (log, finished) = run(repeat_spawned_task(), 3, sync);
+            assert_eq!(
+                log,
+                [
+                    "cond", "task", "body", "cond", "task", "body", "cond", "task", "body", "cond"
+                ],
+                "sync: {sync}"
+            );
+            assert_eq!(finished, Some(true), "sync: {sync}");
+        }
+    }
+
+    #[test]
+    fn repeat_until_failure_lets_its_parent_continue() {
+        let tree = behave! {
+            Behave::Sequence => {
+                @ repeat_spawned_task(),
+                Behave::trigger(Record("after", true)),
+            }
+        };
+        let (log, finished) = run(tree, 2, false);
+        assert_eq!(
+            log,
+            [
+                "cond", "task", "body", "cond", "task", "body", "cond", "after"
+            ]
+        );
+        assert_eq!(finished, Some(true));
+    }
+
+    #[test]
+    fn repeat_until_failure_takes_exactly_one_child() {
+        assert!(!BehaveTree::verify(&behave! { Behave::RepeatUntilFailure }));
+        assert!(!BehaveTree::verify(&behave! {
+            Behave::RepeatUntilFailure => {
+                Behave::AlwaysSucceed,
+                Behave::AlwaysFail,
+            }
+        }));
+    }
+}
+
 fn assert_tree(s: &str, tree: Tree<Behave>) {
     // strip and tidy any indent spaces in the expected output so we can easily compare
     let leading_spaces = s

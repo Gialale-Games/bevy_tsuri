@@ -169,6 +169,7 @@ The following control flow nodes are supported. Control flow logic is part of th
 | `Behave::Invert`        | Inverts success/failure of child. Must only have one child.                                                                       |
 | `Behave::AlwaysSucceed` | Succeeds instantly.                                                                                                               |
 | `Behave::AlwaysFail`    | Fails instantly.                                                                                                                  |
+| `Behave::RepeatUntilFailure` | Runs its child again each time it succeeds, and succeeds once it fails. Must only have one child. |
 
 ### Control Flow Node Examples
 
@@ -214,6 +215,32 @@ let tree = behave! {
         Behave::trigger(TryA),
         Behave::trigger(TryB),
         Behave::trigger(TryC),
+    }
+};
+```
+
+#### RepeatUntilFailure
+
+Use `Behave::RepeatUntilFailure` to run its child again each time it succeeds. Once the child fails, the node succeeds, so the tree goes on with whatever follows it. Put a conditional first in a `Sequence` child to loop while it holds.
+
+```rust
+# use bevy_tsuri::prelude::*;
+# use bevy::prelude::*;
+# #[derive(Clone)]
+# struct AirbourneCheck;
+# #[derive(Clone, Component, Default)]
+# struct FlapWings;
+# #[derive(Clone)]
+# struct Land;
+let tree = behave! {
+    Behave::Sequence => {
+        Behave::RepeatUntilFailure => {
+            Behave::Sequence => {
+                Behave::trigger(AirbourneCheck),
+                Behave::spawn_named("Flap", FlapWings::default()),
+            }
+        },
+        Behave::trigger(Land),
     }
 };
 ```
@@ -566,6 +593,7 @@ https://github.com/user-attachments/assets/ef4f0539-0b4d-4d57-9516-a39783de140f
 
 | bevy_tsuri | bevy |
 | ---------- | ---- |
+| 0.4        | 0.20 |
 | 0.3        | 0.20 |
 | 0.2        | 0.18 |
 | 0.1        | 0.17 |
