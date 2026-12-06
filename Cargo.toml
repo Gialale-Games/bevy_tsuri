@@ -17,6 +17,11 @@ ego-tree = "0.11.0"
 
 [dev-dependencies]
 bevy = {version = "0.20", default-features = true}
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "tick"
+harness = false
 
 [lints.clippy]
 type_complexity = "allow"

@@ -1,0 +1,86 @@
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+name: bench
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep criterion's data outside target/ so the base and head runs share it.
+  CRITERION_HOME: ${{ github.workspace }}/criterion
+
+jobs:
+  bench:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install build dependencies
+        run: sudo apt-get update; sudo apt-get install --no-install-recommends libasound2-dev libudev-dev libwayland-dev
+
+      - name: Install critcmp
+        uses: taiki-e/install-action@v2
+        with:
+          tool: critcmp
+
+      # On pull requests, benchmark the base branch first on the same runner,
+      # so the comparison below is not skewed by differences between machines.
+      - name: Benchmark base (${{ github.base_ref }})
+        id: base
+        if: github.event_name == 'pull_request'
+        run: |
+          git checkout --quiet ${{ github.event.pull_request.base.sha }}
+          if [ -f benches/tick.rs ]; then
+            cargo bench --locked --bench tick -- --save-baseline base
+            echo "ran=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Base has no benchmarks yet; skipping comparison."
+          fi
+          git checkout --quiet ${{ github.sha }}
+
+      - name: Benchmark head
+        run: cargo bench --locked --bench tick -- --save-baseline head
+
+      - name: Write summary
+        run: |
+          {
+            echo "## Benchmarks"
+            echo
+            echo '```'
+            if [ "${{ steps.base.outputs.ran }}" = "true" ]; then
+              critcmp base head
+            else
+              critcmp head
+            fi
+            echo '```'
+            echo
+            echo "_Shared GitHub runners are noisy: treat changes under ~10% as noise._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload criterion data
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ github.sha }}
+          path: criterion
+          retention-days: 30
