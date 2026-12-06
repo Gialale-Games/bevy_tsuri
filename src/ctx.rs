@@ -151,14 +151,19 @@ fn on_behave_status_report(
     let ctx = trigger.event().ctx();
     let Ok(mut bt) = q_bt.get_mut(ctx.behave_entity()) else {
         // This is not necessarily an error - the entity could have been legitimately despawned
-        // as part of gameplay logic.
+        // as part of gameplay logic. A task entity normally goes with its tree, but one spawned
+        // in the same command batch that despawned the tree never got its ChildOf, so despawn
+        // it here rather than leave it running.
         debug!("Failed to get bt entity during status report {:?}", trigger);
+        if let Some(task_entity) = ctx.task_entity() {
+            commands.entity(task_entity).try_despawn();
+        }
         return;
     };
     // remove the waiting trigger component, so the tree will be ticked next time.
     commands
         .entity(ctx.bt_entity)
-        .remove::<BehaveAwaitingTrigger>();
+        .try_remove::<BehaveAwaitingTrigger>();
     let task_entity = match trigger.event() {
         BehaveStatusReport::Success(ctx) => bt.set_node_result(ctx, true),
         BehaveStatusReport::Failure(ctx) => bt.set_node_result(ctx, false),

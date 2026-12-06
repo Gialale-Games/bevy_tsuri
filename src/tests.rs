@@ -545,6 +545,185 @@ mod control_flow {
     }
 }
 
+#[test]
+fn test_despawn_by_trigger_mid_tick_async() {
+    run_despawn_by_trigger_mid_tick(false);
+}
+
+#[test]
+fn test_despawn_by_trigger_mid_tick_sync() {
+    run_despawn_by_trigger_mid_tick(true);
+}
+
+/// A trigger observer runs while the tick's command batch is applied, so it can despawn trees
+/// whose status inserts are still queued behind it in that batch. Waiters spawned on both sides
+/// of the despawner make sure some of those inserts follow the despawn, and the panicking error
+/// handler turns a failed insert into a test failure.
+fn run_despawn_by_trigger_mid_tick(sync: bool) {
+    use bevy::prelude::*;
+
+    #[derive(Clone)]
+    struct Answered;
+
+    #[derive(Clone)]
+    struct Unanswered;
+
+    #[derive(Clone)]
+    struct DespawnWaiters;
+
+    #[derive(Component)]
+    struct Waiter;
+
+    fn on_answered(t: On<BehaveTrigger<Answered>>, mut commands: Commands) {
+        commands.trigger(t.ctx().success());
+    }
+
+    fn on_despawn_waiters(
+        t: On<BehaveTrigger<DespawnWaiters>>,
+        waiters: Query<Entity, With<Waiter>>,
+        mut commands: Commands,
+    ) {
+        for waiter in &waiters {
+            commands.entity(waiter).despawn();
+        }
+        commands.trigger(t.ctx().success());
+    }
+
+    let mut app = App::new();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.add_plugins(MinimalPlugins);
+    let plugin = BehavePlugin::new(Update);
+    app.add_plugins(if sync {
+        plugin.with_synchronous()
+    } else {
+        plugin
+    });
+    app.add_observer(on_answered);
+    app.add_observer(on_despawn_waiters);
+
+    let waiter = || {
+        (
+            Waiter,
+            BehaveTree::new(behave! { Behave::trigger(Unanswered) }),
+        )
+    };
+    let waiters_before: Vec<Entity> = (0..3)
+        .map(|_| app.world_mut().spawn(waiter()).id())
+        .collect();
+    let despawner = app
+        .world_mut()
+        .spawn(BehaveTree::new(behave! {
+            Behave::Sequence => {
+                Behave::trigger(Answered),
+                Behave::trigger(DespawnWaiters),
+            }
+        }))
+        .id();
+    let waiters_after: Vec<Entity> = (0..3)
+        .map(|_| app.world_mut().spawn(waiter()).id())
+        .collect();
+
+    for _ in 0..4 {
+        app.update();
+    }
+
+    for waiter in waiters_before.iter().chain(&waiters_after) {
+        assert!(
+            app.world().get_entity(*waiter).is_err(),
+            "waiter {waiter} survived"
+        );
+    }
+    assert!(app.world().get::<BehaveFinished>(despawner).is_some());
+}
+
+#[test]
+fn test_task_orphaned_by_trigger_mid_tick_async() {
+    run_task_orphaned_by_trigger_mid_tick(false);
+}
+
+#[test]
+fn test_task_orphaned_by_trigger_mid_tick_sync() {
+    run_task_orphaned_by_trigger_mid_tick(true);
+}
+
+/// A tree despawned by a trigger observer earlier in the tick's command batch never becomes the
+/// parent of a task entity spawned later in that batch, so its despawn can't take the task with
+/// it. The task's status report must despawn it instead.
+fn run_task_orphaned_by_trigger_mid_tick(sync: bool) {
+    use bevy::prelude::*;
+
+    #[derive(Clone)]
+    struct DespawnVictims;
+
+    #[derive(Component)]
+    struct Victim;
+
+    #[derive(Component, Clone)]
+    struct Task;
+
+    fn on_despawn_victims(
+        t: On<BehaveTrigger<DespawnVictims>>,
+        victims: Query<Entity, With<Victim>>,
+        mut commands: Commands,
+    ) {
+        for victim in &victims {
+            commands.entity(victim).despawn();
+        }
+        commands.trigger(t.ctx().success());
+    }
+
+    fn report_tasks(tasks: Query<&BehaveCtx, With<Task>>, mut commands: Commands) {
+        for ctx in &tasks {
+            commands.trigger(ctx.success());
+        }
+    }
+
+    let mut app = App::new();
+    app.set_error_handler(bevy::ecs::error::panic);
+    app.add_plugins(MinimalPlugins);
+    let plugin = BehavePlugin::new(Update);
+    app.add_plugins(if sync {
+        plugin.with_synchronous()
+    } else {
+        plugin
+    });
+    app.add_observer(on_despawn_victims);
+    app.add_systems(Update, report_tasks);
+
+    let victim = || {
+        (
+            Victim,
+            BehaveTree::new(behave! { Behave::spawn_named("Task", Task) }),
+        )
+    };
+    let victims_before: Vec<Entity> = (0..3)
+        .map(|_| app.world_mut().spawn(victim()).id())
+        .collect();
+    app.world_mut().spawn(BehaveTree::new(behave! {
+        Behave::trigger(DespawnVictims)
+    }));
+    let victims_after: Vec<Entity> = (0..3)
+        .map(|_| app.world_mut().spawn(victim()).id())
+        .collect();
+
+    for _ in 0..4 {
+        app.update();
+    }
+
+    for victim in victims_before.iter().chain(&victims_after) {
+        assert!(
+            app.world().get_entity(*victim).is_err(),
+            "victim {victim} survived"
+        );
+    }
+    let tasks = app
+        .world_mut()
+        .query_filtered::<Entity, With<Task>>()
+        .iter(app.world())
+        .count();
+    assert_eq!(tasks, 0, "orphaned task entities survived");
+}
+
 fn assert_tree(s: &str, tree: Tree<Behave>) {
     // strip and tidy any indent spaces in the expected output so we can easily compare
     let leading_spaces = s
