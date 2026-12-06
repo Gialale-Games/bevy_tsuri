@@ -6,8 +6,9 @@ use crate::{
 };
 use bevy::ecs::query::QueryData;
 use bevy::ecs::system::SystemState;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
 // use bevy::app::FixedPreUpdate;
 use bevy::ecs::intern::Interned;
 use bevy::ecs::schedule::{ScheduleLabel, SystemSet};
@@ -41,6 +42,10 @@ impl BehavePlugin {
 
     /// Enables use of exclusive system to tick the trees
     /// (to avoid next-frame delays on triggers)
+    ///
+    /// Trees are re-ticked within the frame while they make progress. A tree waiting on a timer,
+    /// or whose loop (`Forever`, `RepeatUntilFailure`) just completed an iteration, continues
+    /// next frame, so each loop runs at most one iteration per frame.
     pub fn with_synchronous(mut self) -> Self {
         self.synchronous = true;
         self
@@ -81,7 +86,6 @@ impl Plugin for BehavePlugin {
         }
 
         app.add_observer(on_tick_timeout_added);
-        app.add_observer(handle_interrupt_responses);
         // adds a global observer to listen for status report events
         app.add_plugins(crate::ctx::plugin);
     }
@@ -147,7 +151,7 @@ fn tick_one(
     time: &Time,
     log_prefix: &str,
     tree: TickableTreeItem,
-) -> BehaveNodeStatus {
+) -> (BehaveNodeStatus, bool) {
     let TickableTreeItem {
         entity: bt_entity,
         mut bt,
@@ -182,7 +186,7 @@ fn tick_one(
     if bt.logging && tick_result != BehaveNodeStatus::RunningTimer {
         info!("{log_prefix}: {bt_entity}\n{}", bt.tree);
     }
-    tick_result
+    (tick_result, tick_ctx.loop_restarted.get())
 }
 
 const SANITY_LOOP_LIMIT: usize = 1000;
@@ -220,12 +224,15 @@ fn tick_trees_sync(
 
         let mut trees_processed = 0;
         for tree in query.iter_mut() {
-            let tick_result =
+            let (tick_result, loop_restarted) =
                 tick_one(&mut commands, &q_parents, &time, "ticked tree (sync)", tree);
             // trees that are waiting on a timer will always be happy to tick, but they don't need to
             // be ticked more than once per frame, since the time won't advance until the next frame.
             // so RunningTimer results don't increment the trees_processed counter.
-            if tick_result != BehaveNodeStatus::RunningTimer {
+            // Likewise, a tree whose loop (Forever, RepeatUntilFailure) just completed an iteration
+            // continues next frame: otherwise a loop of instantly-answered triggers would spin here
+            // until SANITY_LOOP_LIMIT every frame.
+            if tick_result != BehaveNodeStatus::RunningTimer && !loop_restarted {
                 trees_processed += 1;
             }
         }
@@ -302,6 +309,7 @@ impl TickCtx {
             supervisor_entity: None,
             elapsed_secs,
             logging: false,
+            loop_restarted: Cell::new(false),
         }
     }
     /// Set the optional supervisor entity that is controlling the behaviour tree.
@@ -334,6 +342,9 @@ pub(crate) struct TickCtx {
     pub(crate) supervisor_entity: Option<Entity>,
     /// Bevy's Time res elapsed_secs
     pub(crate) elapsed_secs: f32,
+    /// Set during a tick when a looping node (Forever, RepeatUntilFailure) completed an
+    /// iteration and will restart its child next tick.
+    pub(crate) loop_restarted: Cell<bool>,
 }
 
 impl BehaveTree {
@@ -360,6 +371,11 @@ impl BehaveTree {
     /// number of children.
     pub fn verify(tree: &Tree<Behave>) -> bool {
         verify_tree(&tree.root())
+    }
+
+    /// Is verbose logging enabled?
+    pub(crate) fn logging(&self) -> bool {
+        self.logging
     }
 
     /// Should verbose logging be enabled? (typically just for debugging).
@@ -527,7 +543,7 @@ impl BehaveInterrupt {
 }
 
 #[derive(Resource, Default)]
-struct InterruptState {
+pub(crate) struct InterruptState {
     /// Maps temp entities to their original contexts for cleanup, inversion flag, and trigger name
     pending_interrupts: HashMap<Entity, InterruptContext>,
     /// Entities that have been processed
@@ -578,6 +594,7 @@ fn tick_interrupt_components(
                         supervisor_entity: ctx.supervisor_entity(),
                         elapsed_secs: 0.0,
                         logging: false,
+                        loop_restarted: Cell::new(false),
                     },
                 );
 
@@ -587,39 +604,44 @@ fn tick_interrupt_components(
     }
 }
 
-/// System to handle interrupt trigger responses
-fn handle_interrupt_responses(
-    trigger: On<BehaveStatusReport>,
-    mut interrupt_state: ResMut<InterruptState>,
-    mut commands: Commands,
-    q_trees: Query<&BehaveTree>,
-) {
-    let response_ctx = trigger.event().ctx();
-    let temp_entity = response_ctx.behave_entity();
-
-    if let Some(InterruptContext {
+/// Handles a status report answering an interrupt trigger, returning false if the report was
+/// not for an interrupt. Called from the status report observer, so that every report doesn't
+/// pay for a second observer.
+pub(crate) fn handle_interrupt_response(
+    report: &BehaveStatusReport,
+    interrupt_state: &mut ResMut<InterruptState>,
+    commands: &mut Commands,
+    tree_logging: impl FnOnce(Entity) -> bool,
+) -> bool {
+    // skip the lookup (and the change detection a mutable access would cause) when no
+    // interrupt is pending.
+    if interrupt_state.pending_interrupts.is_empty() {
+        return false;
+    }
+    let temp_entity = report.ctx().behave_entity();
+    let Some(InterruptContext {
         ctx: original_ctx,
         inverted,
         name,
     }) = interrupt_state.pending_interrupts.remove(&temp_entity)
-    {
-        commands.entity(temp_entity).despawn();
+    else {
+        return false;
+    };
+    commands.entity(temp_entity).despawn();
 
-        let trigger_succeeded = matches!(trigger.event(), BehaveStatusReport::Success(_));
-        let should_interrupt = if inverted {
-            !trigger_succeeded
-        } else {
-            trigger_succeeded
-        };
+    let trigger_succeeded = matches!(report, BehaveStatusReport::Success(_));
+    let should_interrupt = if inverted {
+        !trigger_succeeded
+    } else {
+        trigger_succeeded
+    };
 
-        if should_interrupt {
-            if let Ok(tree) = q_trees.get(original_ctx.behave_entity())
-                && tree.logging
-            {
-                let inversion_info = if inverted { " (inverted)" } else { "" };
-                info!("🛑 Interrupted by: {}{}", name, inversion_info);
-            }
-            commands.trigger(original_ctx.success());
+    if should_interrupt {
+        if tree_logging(original_ctx.behave_entity()) {
+            let inversion_info = if inverted { " (inverted)" } else { "" };
+            info!("🛑 Interrupted by: {}{}", name, inversion_info);
         }
+        commands.trigger(original_ctx.success());
     }
+    true
 }
