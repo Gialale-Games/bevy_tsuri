@@ -128,34 +128,65 @@ fn tick_trees(
     time: Res<Time>,
 ) {
     for (bt_entity, mut bt, opt_parent, target_entity, opt_sup_entity) in query.iter_mut() {
-        let target_entity = match target_entity {
-            BehaveTargetEntity::Parent => opt_parent
-                .map(|p| p.parent())
-                .unwrap_or(Entity::PLACEHOLDER),
-            BehaveTargetEntity::Entity(e) => *e,
-            BehaveTargetEntity::RootAncestor => q_parents.root_ancestor(bt_entity),
-        };
-        let tick_ctx = TickCtx::new(bt_entity, target_entity, time.elapsed_secs())
-            .with_optional_sup_entity(opt_sup_entity.map(|c| c.0));
-        let tick_result = bt.tick(&mut commands, &tick_ctx);
-        match tick_result {
-            BehaveNodeStatus::AwaitingTrigger => {
-                commands.entity(bt_entity).try_insert(BehaveAwaitingTrigger);
-            }
-            BehaveNodeStatus::Success => {
-                commands.entity(bt_entity).try_insert(BehaveFinished(true));
-            }
-            BehaveNodeStatus::Failure => {
-                commands.entity(bt_entity).try_insert(BehaveFinished(false));
-            }
-            BehaveNodeStatus::RunningTimer => {}
-            BehaveNodeStatus::Running => {}
-            BehaveNodeStatus::PendingReset => {}
-        }
-        if bt.logging && tick_result != BehaveNodeStatus::RunningTimer {
-            info!("ticked tree(async): {bt_entity}\n{}", bt.tree);
-        }
+        tick_one(
+            &mut commands,
+            &q_parents,
+            &time,
+            "ticked tree(async)",
+            bt_entity,
+            &mut bt,
+            opt_parent,
+            target_entity,
+            opt_sup_entity,
+        );
     }
+}
+
+/// Ticks one tree: resolves its target entity, ticks it, and queues the status
+/// component its result calls for.
+///
+/// The status components use `try_insert`, because a trigger observer run while the
+/// tick's command batch applies may despawn the tree first.
+#[allow(clippy::too_many_arguments)]
+fn tick_one(
+    commands: &mut Commands,
+    q_parents: &Query<&ChildOf>,
+    time: &Time,
+    log_prefix: &str,
+    bt_entity: Entity,
+    bt: &mut BehaveTree,
+    opt_parent: Option<&ChildOf>,
+    target_entity: &BehaveTargetEntity,
+    opt_sup_entity: Option<&BehaveSupervisorEntity>,
+) -> BehaveNodeStatus {
+    let target_entity = match target_entity {
+        BehaveTargetEntity::Parent => opt_parent
+            .map(|p| p.parent())
+            .unwrap_or(Entity::PLACEHOLDER),
+        BehaveTargetEntity::Entity(e) => *e,
+        BehaveTargetEntity::RootAncestor => q_parents.root_ancestor(bt_entity),
+    };
+    let tick_ctx = TickCtx::new(bt_entity, target_entity, time.elapsed_secs())
+        .with_optional_sup_entity(opt_sup_entity.map(|c| c.0));
+    let tick_result = bt.tick(commands, &tick_ctx);
+    match tick_result {
+        BehaveNodeStatus::AwaitingTrigger => {
+            commands.entity(bt_entity).try_insert(BehaveAwaitingTrigger);
+        }
+        BehaveNodeStatus::Success => {
+            commands.entity(bt_entity).try_insert(BehaveFinished(true));
+        }
+        BehaveNodeStatus::Failure => {
+            commands.entity(bt_entity).try_insert(BehaveFinished(false));
+        }
+        BehaveNodeStatus::RunningTimer => {}
+        BehaveNodeStatus::Running => {}
+        BehaveNodeStatus::PendingReset => {}
+    }
+    if bt.logging && tick_result != BehaveNodeStatus::RunningTimer {
+        info!("{log_prefix}: {bt_entity}\n{}", bt.tree);
+    }
+    tick_result
 }
 
 const SANITY_LOOP_LIMIT: usize = 1000;
@@ -203,33 +234,17 @@ fn tick_trees_sync(
 
         let mut trees_processed = 0;
         for (bt_entity, mut bt, opt_parent, target_entity, opt_sup_entity) in query.iter_mut() {
-            let target_entity = match target_entity {
-                BehaveTargetEntity::Parent => opt_parent
-                    .map(|p| p.parent())
-                    .unwrap_or(Entity::PLACEHOLDER),
-                BehaveTargetEntity::Entity(e) => *e,
-                BehaveTargetEntity::RootAncestor => q_parents.root_ancestor(bt_entity),
-            };
-            let tick_ctx = TickCtx::new(bt_entity, target_entity, time.elapsed_secs())
-                .with_optional_sup_entity(opt_sup_entity.map(|c| c.0));
-            let tick_result = bt.tick(&mut commands, &tick_ctx);
-            match tick_result {
-                BehaveNodeStatus::AwaitingTrigger => {
-                    commands.entity(bt_entity).try_insert(BehaveAwaitingTrigger);
-                }
-                BehaveNodeStatus::Success => {
-                    commands.entity(bt_entity).try_insert(BehaveFinished(true));
-                }
-                BehaveNodeStatus::Failure => {
-                    commands.entity(bt_entity).try_insert(BehaveFinished(false));
-                }
-                BehaveNodeStatus::RunningTimer => {}
-                BehaveNodeStatus::Running => {}
-                BehaveNodeStatus::PendingReset => {}
-            }
-            if bt.logging && tick_result != BehaveNodeStatus::RunningTimer {
-                info!("ticked tree (sync): {bt_entity}\n{}", bt.tree);
-            }
+            let tick_result = tick_one(
+                &mut commands,
+                &q_parents,
+                &time,
+                "ticked tree (sync)",
+                bt_entity,
+                &mut bt,
+                opt_parent,
+                target_entity,
+                opt_sup_entity,
+            );
             // trees that are waiting on a timer will always be happy to tick, but they don't need to
             // be ticked more than once per frame, since the time won't advance until the next frame.
             // so RunningTimer results don't increment the trees_processed counter.
