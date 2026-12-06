@@ -13,8 +13,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep criterion's data outside target/ so the base and head runs share it.
-  CRITERION_HOME: ${{ github.workspace }}/criterion
 
 jobs:
   bench:
@@ -82,5 +80,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: criterion-${{ github.sha }}
-          path: criterion
+          path: target/criterion
           retention-days: 30
