@@ -317,6 +317,7 @@ fn tick_node(
             match tick_node(&mut only_child, commands, tick_ctx) {
                 // if our child node completes, reset next tick so we can run it again
                 BehaveNodeStatus::Success | BehaveNodeStatus::Failure => {
+                    tick_ctx.loop_restarted.set(true);
                     n.value().status = Some(BehaveNodeStatus::PendingReset);
                     BehaveNodeStatus::PendingReset
                 }
@@ -330,7 +331,10 @@ fn tick_node(
                 return BehaveNodeStatus::Success;
             };
             let res = match tick_node(&mut only_child, commands, tick_ctx) {
-                BehaveNodeStatus::Success => BehaveNodeStatus::PendingReset,
+                BehaveNodeStatus::Success => {
+                    tick_ctx.loop_restarted.set(true);
+                    BehaveNodeStatus::PendingReset
+                }
                 BehaveNodeStatus::Failure => BehaveNodeStatus::Success,
                 BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
                 other => other,
@@ -417,8 +421,7 @@ fn tick_node(
             bundle,
             name: _,
         } => {
-            let mut e = commands.spawn(());
-            e.insert(ChildOf(tick_ctx.bt_entity));
+            let mut e = commands.spawn(ChildOf(tick_ctx.bt_entity));
             let ctx = BehaveCtx::new_for_entity(task_node, tick_ctx, e.id());
             let id = e.dyn_insert(bundle.clone(), Some(ctx)).id();
             *task_status = EntityTaskStatus::Started(id);

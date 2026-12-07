@@ -745,3 +745,36 @@ fn assert_tree(s: &str, tree: Tree<Behave>) {
     expected.push('\n');
     assert_eq!(tree.to_string(), expected);
 }
+
+/// In synchronous mode a Forever loop of instantly-answered triggers restarts once per frame,
+/// rather than spinning until the tick loop's sanity limit.
+#[test]
+fn test_sync_forever_restarts_once_per_frame() {
+    use crate::prelude::*;
+    use bevy::prelude::*;
+
+    #[derive(Clone)]
+    struct Ping;
+
+    #[derive(Resource, Default)]
+    struct Pings(u32);
+
+    fn on_ping(t: On<BehaveTrigger<Ping>>, mut pings: ResMut<Pings>, mut commands: Commands) {
+        pings.0 += 1;
+        commands.trigger(t.ctx().success());
+    }
+
+    const UPDATES: u32 = 10;
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.add_plugins(BehavePlugin::new(Update).with_synchronous());
+    app.init_resource::<Pings>();
+    app.add_observer(on_ping);
+    app.world_mut().spawn(BehaveTree::new(behave! {
+        Behave::Forever => { Behave::trigger(Ping) }
+    }));
+    for _ in 0..UPDATES {
+        app.update();
+    }
+    assert_eq!(app.world().resource::<Pings>().0, UPDATES);
+}
