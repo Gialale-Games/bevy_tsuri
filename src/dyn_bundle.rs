@@ -7,7 +7,7 @@
 use bevy::ecs::system::{EntityCommand, EntityCommands};
 use bevy::prelude::{Bundle, Commands, EntityWorldMut};
 
-use dyn_clone::DynClone;
+use std::sync::Arc;
 
 use crate::ctx::BehaveCtx;
 
@@ -16,56 +16,22 @@ pub mod prelude {
     pub use super::{DynamicBundel, DynamicInsert};
 }
 
-/// we want to insert the BehaveCtx at the same time as the dynamic bundle, because we want to be
-/// able to write Trigger<OnAdd, BehaveCtx> and see the bundle components on the entity already.
-fn insert<T: Bundle + Clone>(bundle: T) -> impl DynEntityCommand {
-    move |mut entity_world: EntityWorldMut, ctx: Option<BehaveCtx>| {
-        let entity = entity_world.id();
-
-        entity_world.world_scope(|world| {
-            if let Ok(mut entity) = world.get_entity_mut(entity) {
-                if let Some(ctx) = ctx {
-                    entity.insert((ctx, bundle));
-                } else {
-                    entity.insert(bundle);
-                }
-            } else {
-                panic!(
-                    "error[B0003]: Could not insert a bundle (of type `{}`) for entity {:?} because it doesn't exist in this World.",
-                    std::any::type_name::<T>(),
-                    entity
-                );
-            }
-        });
-    }
-}
-
-trait DynEntityCommand<Marker = ()>: DynClone + Send + Sync + 'static {
-    fn apply_dyn_bundle(self: Box<Self>, entity: EntityWorldMut, ctx: Option<BehaveCtx>);
-}
-
-impl<F> DynEntityCommand for F
-where
-    F: FnOnce(EntityWorldMut, Option<BehaveCtx>) + DynClone + Send + Sync + 'static,
-{
-    fn apply_dyn_bundle(self: Box<Self>, entity: EntityWorldMut, ctx: Option<BehaveCtx>) {
-        self(entity, ctx);
-    }
-}
+type BundleFn = dyn Fn(&mut EntityWorldMut, Option<BehaveCtx>) + Send + Sync + 'static;
 
 impl EntityCommand for DynamicSpawnWrapper {
     type Out = ();
-    fn apply(self, entity: EntityWorldMut) {
-        self.bundel_fn.apply_dyn_bundle(entity, self.ctx);
+    fn apply(self, mut entity: EntityWorldMut) {
+        (self.bundel_fn)(&mut entity, self.ctx);
     }
 }
 
-dyn_clone::clone_trait_object!(DynEntityCommand);
-/// A dynamic bundle of components that can be inserted using `dyn_insert` or `dyn_spawn`
+/// A dynamic bundle of components that can be inserted using `dyn_insert` or `dyn_spawn`.
+///
+/// Cloning is cheap (a reference count bump): the wrapped bundle is only cloned when it is
+/// inserted.
 #[derive(Clone)]
 pub struct DynamicBundel {
-    #[allow(dead_code)]
-    bundle_fn: Box<dyn DynEntityCommand>,
+    bundle_fn: Arc<BundleFn>,
 }
 impl std::fmt::Debug for DynamicBundel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,7 +43,15 @@ impl DynamicBundel {
     /// Create a DynamicBundel from a normal bevy Bundle by moving into a closure
     pub fn new<T: Bundle + Clone>(bundle: T) -> DynamicBundel {
         DynamicBundel {
-            bundle_fn: Box::new(insert(bundle)),
+            // we insert the BehaveCtx at the same time as the bundle, so that observers of
+            // `Add<BehaveCtx>` see the bundle components on the entity already.
+            bundle_fn: Arc::new(move |entity: &mut EntityWorldMut, ctx: Option<BehaveCtx>| {
+                if let Some(ctx) = ctx {
+                    entity.insert((ctx, bundle.clone()));
+                } else {
+                    entity.insert(bundle.clone());
+                }
+            }),
         }
     }
 }
@@ -114,7 +88,7 @@ impl<'a> DynamicInsert<'a> for EntityCommands<'a> {
 }
 
 struct DynamicSpawnWrapper {
-    bundel_fn: Box<dyn DynEntityCommand>,
+    bundel_fn: Arc<BundleFn>,
     ctx: Option<BehaveCtx>,
 }
 

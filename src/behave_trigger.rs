@@ -1,7 +1,7 @@
 // This is a a trigger version of an updated version of https://crates.io/crates/bevy_dynamic_bundle
 use crate::ctx::BehaveCtx;
 use bevy::prelude::*;
-use dyn_clone::DynClone;
+use std::sync::Arc;
 
 /// A wrapper around a user-provided type, which we trigger to test a condition or cause an action.
 #[derive(Event, Debug, Clone)]
@@ -22,25 +22,7 @@ impl<T: Clone + Send + Sync> BehaveTrigger<T> {
     }
 }
 
-fn world_trigger<T: Clone + Send + Sync + 'static>(bundle: T) -> impl DynTriggerCommand {
-    move |ctx: BehaveCtx, world: &mut World| {
-        let ev = BehaveTrigger::<T> { inner: bundle, ctx };
-        world.trigger(ev);
-    }
-}
-
-trait DynTriggerCommand<Marker = ()>: DynClone + Send + Sync + 'static {
-    fn apply(self: Box<Self>, ctx: BehaveCtx, world: &mut World);
-}
-
-impl<F> DynTriggerCommand for F
-where
-    F: FnOnce(BehaveCtx, &mut World) + DynClone + Send + Sync + 'static,
-{
-    fn apply(self: Box<Self>, ctx: BehaveCtx, world: &mut World) {
-        self(ctx, world);
-    }
-}
+type TriggerFn = dyn Fn(BehaveCtx, &mut World) + Send + Sync + 'static;
 
 struct CommandWrapper {
     ctx: BehaveCtx,
@@ -50,16 +32,16 @@ struct CommandWrapper {
 impl Command for CommandWrapper {
     type Out = ();
     fn apply(self, world: &mut World) {
-        self.cmd.trig_fn.apply(self.ctx, world);
+        (self.cmd.trig_fn)(self.ctx, world);
     }
 }
 
-dyn_clone::clone_trait_object!(DynTriggerCommand);
+/// A type-erased trigger value. Cloning is cheap (a reference count bump): the wrapped value
+/// is only cloned when the trigger is actually emitted.
 #[derive(Clone)]
 pub struct DynamicTrigger {
-    #[allow(dead_code)]
-    trig_fn: Box<dyn DynTriggerCommand>,
-    type_name: String,
+    trig_fn: Arc<TriggerFn>,
+    type_name: &'static str,
 }
 impl std::fmt::Debug for DynamicTrigger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,13 +51,18 @@ impl std::fmt::Debug for DynamicTrigger {
 
 impl DynamicTrigger {
     pub fn type_name(&self) -> &str {
-        &self.type_name
+        self.type_name
     }
     pub fn new<T: Clone + Send + Sync + 'static>(trig: T) -> DynamicTrigger {
         DynamicTrigger {
-            trig_fn: Box::new(world_trigger(trig)),
+            trig_fn: Arc::new(move |ctx: BehaveCtx, world: &mut World| {
+                world.trigger(BehaveTrigger::<T> {
+                    inner: trig.clone(),
+                    ctx,
+                });
+            }),
             // preserve the type name for debugging
-            type_name: std::any::type_name::<T>().to_string(),
+            type_name: std::any::type_name::<T>(),
         }
     }
 }

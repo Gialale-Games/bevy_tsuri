@@ -1,3 +1,4 @@
+use crate::interrupt::InterruptState;
 use crate::prelude::*;
 use bevy::prelude::*;
 use ego_tree::NodeId;
@@ -146,10 +147,30 @@ impl BehaveStatusReport {
 fn on_behave_status_report(
     trigger: On<BehaveStatusReport>,
     mut commands: Commands,
-    mut q_bt: Query<&mut BehaveTree, Without<BehaveFinished>>,
+    mut interrupt_state: ResMut<InterruptState>,
+    mut q_bt: Query<(&mut BehaveTree, Has<BehaveAwaitingTrigger>), Without<BehaveFinished>>,
 ) {
+    // skip the lookup (and the change detection a mutable access would cause) when no
+    // interrupt is pending.
+    if interrupt_state.has_pending()
+        && let Some(response) = interrupt_state.take_response(trigger.event())
+    {
+        commands.entity(response.temp_entity).despawn();
+        if response.should_interrupt {
+            let task_ctx = response.task_ctx;
+            if q_bt
+                .get(task_ctx.behave_entity())
+                .is_ok_and(|(bt, _)| bt.logging())
+            {
+                let inversion_info = if response.inverted { " (inverted)" } else { "" };
+                info!("🛑 Interrupted by: {}{}", response.name, inversion_info);
+            }
+            commands.trigger(task_ctx.success());
+        }
+        return;
+    }
     let ctx = trigger.event().ctx();
-    let Ok(mut bt) = q_bt.get_mut(ctx.behave_entity()) else {
+    let Ok((mut bt, awaiting)) = q_bt.get_mut(ctx.behave_entity()) else {
         // This is not necessarily an error - the entity could have been legitimately despawned
         // as part of gameplay logic. A task entity normally goes with its tree, but one spawned
         // in the same command batch that despawned the tree never got its ChildOf, so despawn
@@ -161,9 +182,11 @@ fn on_behave_status_report(
         return;
     };
     // remove the waiting trigger component, so the tree will be ticked next time.
-    commands
-        .entity(ctx.bt_entity)
-        .try_remove::<BehaveAwaitingTrigger>();
+    if awaiting {
+        commands
+            .entity(ctx.bt_entity)
+            .try_remove::<BehaveAwaitingTrigger>();
+    }
     let task_entity = match trigger.event() {
         BehaveStatusReport::Success(ctx) => bt.set_node_result(ctx, true),
         BehaveStatusReport::Failure(ctx) => bt.set_node_result(ctx, false),
