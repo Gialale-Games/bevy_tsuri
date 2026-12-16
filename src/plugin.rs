@@ -1,14 +1,13 @@
 use crate::{
-    BehaveNode, BehaveNodeStatus, EntityTaskStatus, NodeKind, TriggerTaskStatus,
-    behave_trigger::{DynamicTrigger, DynamicTriggerCommand},
+    BehaveNode, BehaveNodeStatus, EntityTaskStatus, NodeKind, TickOutcome, TriggerTaskStatus,
+    interrupt::{InterruptState, tick_interrupt_components},
     prelude::*,
     tick_node,
 };
+use bevy::ecs::entity::EntityHashSet;
 use bevy::ecs::query::QueryData;
 use bevy::ecs::system::SystemState;
-use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
-use std::cell::Cell;
 // use bevy::app::FixedPreUpdate;
 use bevy::ecs::intern::Interned;
 use bevy::ecs::schedule::{ScheduleLabel, SystemSet};
@@ -151,7 +150,7 @@ fn tick_one(
     time: &Time,
     log_prefix: &str,
     tree: TickableTreeItem,
-) -> (BehaveNodeStatus, bool) {
+) -> TickOutcome {
     let TickableTreeItem {
         entity: bt_entity,
         mut bt,
@@ -168,8 +167,8 @@ fn tick_one(
     };
     let tick_ctx = TickCtx::new(bt_entity, target_entity, time.elapsed_secs())
         .with_optional_sup_entity(opt_sup_entity.map(|c| c.0));
-    let tick_result = bt.tick(commands, &tick_ctx);
-    match tick_result {
+    let outcome = bt.tick(commands, &tick_ctx);
+    match outcome.status {
         BehaveNodeStatus::AwaitingTrigger => {
             commands.entity(bt_entity).try_insert(BehaveAwaitingTrigger);
         }
@@ -183,10 +182,10 @@ fn tick_one(
         BehaveNodeStatus::Running => {}
         BehaveNodeStatus::PendingReset => {}
     }
-    if bt.logging && tick_result != BehaveNodeStatus::RunningTimer {
+    if bt.logging && outcome.status != BehaveNodeStatus::RunningTimer {
         info!("{log_prefix}: {bt_entity}\n{}", bt.tree);
     }
-    (tick_result, tick_ctx.loop_restarted.get())
+    outcome
 }
 
 const SANITY_LOOP_LIMIT: usize = 1000;
@@ -199,6 +198,10 @@ const SANITY_LOOP_LIMIT: usize = 1000;
 /// This means that if you have a tree with a Behave::trigger(Whatever), which returns immediately,
 /// (eg, the observer reports the status via commands.trigger), it will be re-ticked immediately,
 /// and progress to the next node, without any next-frame delay.
+///
+/// A tree is ticked at most once more in a frame after it waits on a timer or one of its loops
+/// (`Forever`, `RepeatUntilFailure`) completes an iteration: `done_this_frame` keeps it out of
+/// later passes, which other trees still making progress would otherwise cause.
 fn tick_trees_sync(
     world: &mut World,
     params: &mut SystemState<(
@@ -207,7 +210,9 @@ fn tick_trees_sync(
         Commands,
         Res<Time>,
     )>,
+    mut done_this_frame: Local<EntityHashSet>,
 ) -> Result {
+    done_this_frame.clear();
     let mut sanity_counter = 0;
     loop {
         let (mut query, q_parents, mut commands, time) = params.get_mut(world)?;
@@ -224,15 +229,20 @@ fn tick_trees_sync(
 
         let mut trees_processed = 0;
         for tree in query.iter_mut() {
-            let (tick_result, loop_restarted) =
-                tick_one(&mut commands, &q_parents, &time, "ticked tree (sync)", tree);
+            let bt_entity = tree.entity;
+            if done_this_frame.contains(&bt_entity) {
+                continue;
+            }
+            let outcome = tick_one(&mut commands, &q_parents, &time, "ticked tree (sync)", tree);
             // trees that are waiting on a timer will always be happy to tick, but they don't need to
             // be ticked more than once per frame, since the time won't advance until the next frame.
-            // so RunningTimer results don't increment the trees_processed counter.
             // Likewise, a tree whose loop (Forever, RepeatUntilFailure) just completed an iteration
             // continues next frame: otherwise a loop of instantly-answered triggers would spin here
-            // until SANITY_LOOP_LIMIT every frame.
-            if tick_result != BehaveNodeStatus::RunningTimer && !loop_restarted {
+            // until SANITY_LOOP_LIMIT every frame. Such trees are done for this frame, and don't
+            // count as processed.
+            if outcome.status == BehaveNodeStatus::RunningTimer || outcome.loop_restarted {
+                done_this_frame.insert(bt_entity);
+            } else {
                 trees_processed += 1;
             }
         }
@@ -309,7 +319,6 @@ impl TickCtx {
             supervisor_entity: None,
             elapsed_secs,
             logging: false,
-            loop_restarted: Cell::new(false),
         }
     }
     /// Set the optional supervisor entity that is controlling the behaviour tree.
@@ -342,9 +351,6 @@ pub(crate) struct TickCtx {
     pub(crate) supervisor_entity: Option<Entity>,
     /// Bevy's Time res elapsed_secs
     pub(crate) elapsed_secs: f32,
-    /// Set during a tick when a looping node (Forever, RepeatUntilFailure) completed an
-    /// iteration and will restart its child next tick.
-    pub(crate) loop_restarted: Cell<bool>,
 }
 
 impl BehaveTree {
@@ -384,7 +390,7 @@ impl BehaveTree {
         self
     }
 
-    fn tick(&mut self, commands: &mut Commands, tick_ctx: &TickCtx) -> BehaveNodeStatus {
+    fn tick(&mut self, commands: &mut Commands, tick_ctx: &TickCtx) -> TickOutcome {
         let mut node = self.tree.root_mut();
         tick_node(&mut node, commands, tick_ctx)
     }
@@ -480,168 +486,4 @@ fn tick_timeout_components(
             }
         }
     }
-}
-
-/// Will interrupt and report success if any trigger reports success
-#[derive(Component, Debug, Clone, Default)]
-pub struct BehaveInterrupt {
-    triggers: Vec<InterruptTrigger>,
-}
-
-#[derive(Debug, Clone)]
-struct InterruptTrigger {
-    dynamic_trigger: DynamicTrigger,
-    inverted: bool,
-    name: &'static str,
-}
-
-impl BehaveInterrupt {
-    /// Creates a new BehaveInterrupt which will check the given trigger every frame.
-    /// If the trigger reports success, the interrupted node will report success and be interrupted.
-    /// If the trigger reports failure nothing happens.
-    pub fn by<T: Clone + Send + Sync + 'static>(trigger: T) -> Self {
-        let mut interrupt = Self::default();
-        interrupt.add_trigger(trigger, false);
-        interrupt
-    }
-
-    /// Creates a new BehaveInterrupt which will check the given trigger with inverted result every frame.
-    /// If the trigger reports success, the interrupted node will report success and be interrupted.
-    /// If the trigger reports failure nothing happens.
-    pub fn by_not<T: Clone + Send + Sync + 'static>(trigger: T) -> Self {
-        let mut interrupt = Self::default();
-        interrupt.add_trigger(trigger, true);
-        interrupt
-    }
-
-    /// Adds another trigger to check. If any trigger reports success, the interrupted node will report success.
-    pub fn or<T: Clone + Send + Sync + 'static>(mut self, trigger: T) -> Self {
-        self.add_trigger(trigger, false);
-        self
-    }
-
-    /// Adds another trigger to check with inverted result. If the trigger reports failure (inverted to success), the interrupted node will report success.
-    pub fn or_not<T: Clone + Send + Sync + 'static>(mut self, trigger: T) -> Self {
-        self.add_trigger(trigger, true);
-        self
-    }
-
-    fn add_trigger<T>(&mut self, trigger: T, inverted: bool)
-    where
-        T: Clone + Send + Sync + 'static,
-    {
-        let name = std::any::type_name::<T>()
-            .rsplit("::")
-            .next()
-            .unwrap_or("Unknown");
-        self.triggers.push(InterruptTrigger {
-            dynamic_trigger: DynamicTrigger::new(trigger),
-            inverted,
-            name,
-        });
-    }
-}
-
-#[derive(Resource, Default)]
-pub(crate) struct InterruptState {
-    /// Maps temp entities to their original contexts for cleanup, inversion flag, and trigger name
-    pending_interrupts: HashMap<Entity, InterruptContext>,
-    /// Entities that have been processed
-    processed_this_frame: HashSet<Entity>,
-}
-
-struct InterruptContext {
-    ctx: BehaveCtx,
-    inverted: bool,
-    name: &'static str,
-}
-
-fn tick_interrupt_components(
-    q: Query<(Entity, &BehaveInterrupt, &BehaveCtx)>,
-    mut interrupt_state: ResMut<InterruptState>,
-    mut commands: Commands,
-) {
-    // Despawn any leftover temp entities from previous frames that never got a response
-    for (temp_entity, _) in interrupt_state.pending_interrupts.drain() {
-        commands.entity(temp_entity).try_despawn();
-    }
-    interrupt_state.processed_this_frame.clear();
-
-    for (entity, interrupt, ctx) in q.iter() {
-        if interrupt_state.processed_this_frame.insert(entity) {
-            for InterruptTrigger {
-                dynamic_trigger,
-                inverted,
-                name,
-            } in &interrupt.triggers
-            {
-                let temp_entity = commands.spawn_empty().id();
-
-                interrupt_state.pending_interrupts.insert(
-                    temp_entity,
-                    InterruptContext {
-                        ctx: *ctx,
-                        inverted: *inverted,
-                        name,
-                    },
-                );
-
-                let interrupt_ctx = BehaveCtx::new_for_trigger(
-                    ctx.task_node(),
-                    &TickCtx {
-                        bt_entity: temp_entity,
-                        target_entity: ctx.target_entity(),
-                        supervisor_entity: ctx.supervisor_entity(),
-                        elapsed_secs: 0.0,
-                        logging: false,
-                        loop_restarted: Cell::new(false),
-                    },
-                );
-
-                commands.dyn_trigger(dynamic_trigger.clone(), interrupt_ctx);
-            }
-        }
-    }
-}
-
-/// Handles a status report answering an interrupt trigger, returning false if the report was
-/// not for an interrupt. Called from the status report observer, so that every report doesn't
-/// pay for a second observer.
-pub(crate) fn handle_interrupt_response(
-    report: &BehaveStatusReport,
-    interrupt_state: &mut ResMut<InterruptState>,
-    commands: &mut Commands,
-    tree_logging: impl FnOnce(Entity) -> bool,
-) -> bool {
-    // skip the lookup (and the change detection a mutable access would cause) when no
-    // interrupt is pending.
-    if interrupt_state.pending_interrupts.is_empty() {
-        return false;
-    }
-    let temp_entity = report.ctx().behave_entity();
-    let Some(InterruptContext {
-        ctx: original_ctx,
-        inverted,
-        name,
-    }) = interrupt_state.pending_interrupts.remove(&temp_entity)
-    else {
-        return false;
-    };
-    commands.entity(temp_entity).despawn();
-
-    let trigger_succeeded = matches!(report, BehaveStatusReport::Success(_));
-    let should_interrupt = if inverted {
-        !trigger_succeeded
-    } else {
-        trigger_succeeded
-    };
-
-    if should_interrupt {
-        if tree_logging(original_ctx.behave_entity()) {
-            let inversion_info = if inverted { " (inverted)" } else { "" };
-            info!("🛑 Interrupted by: {}{}", name, inversion_info);
-        }
-        commands.trigger(original_ctx.success());
-    }
-    true
 }

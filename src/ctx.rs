@@ -1,4 +1,4 @@
-use crate::plugin::{InterruptState, handle_interrupt_response};
+use crate::interrupt::InterruptState;
 use crate::prelude::*;
 use bevy::prelude::*;
 use ego_tree::NodeId;
@@ -150,9 +150,23 @@ fn on_behave_status_report(
     mut interrupt_state: ResMut<InterruptState>,
     mut q_bt: Query<(&mut BehaveTree, Has<BehaveAwaitingTrigger>), Without<BehaveFinished>>,
 ) {
-    if handle_interrupt_response(trigger.event(), &mut interrupt_state, &mut commands, |e| {
-        q_bt.get(e).is_ok_and(|(bt, _)| bt.logging())
-    }) {
+    // skip the lookup (and the change detection a mutable access would cause) when no
+    // interrupt is pending.
+    if interrupt_state.has_pending()
+        && let Some(response) = interrupt_state.take_response(trigger.event())
+    {
+        commands.entity(response.temp_entity).despawn();
+        if response.should_interrupt {
+            let task_ctx = response.task_ctx;
+            if q_bt
+                .get(task_ctx.behave_entity())
+                .is_ok_and(|(bt, _)| bt.logging())
+            {
+                let inversion_info = if response.inverted { " (inverted)" } else { "" };
+                info!("🛑 Interrupted by: {}{}", response.name, inversion_info);
+            }
+            commands.trigger(task_ctx.success());
+        }
         return;
     }
     let ctx = trigger.event().ctx();

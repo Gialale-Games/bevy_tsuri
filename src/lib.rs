@@ -9,6 +9,7 @@ use ego_tree::*;
 mod behave_trigger;
 mod ctx;
 mod dyn_bundle;
+mod interrupt;
 mod plugin;
 
 #[cfg(test)]
@@ -28,6 +29,7 @@ pub mod prelude {
     pub use super::behave;
     pub use super::behave_trigger::BehaveTrigger;
     pub use super::ctx::*;
+    pub use super::interrupt::BehaveInterrupt;
     pub use super::plugin::*;
     pub use super::{Behave, BehaveFinished};
     pub use ego_tree::*;
@@ -288,16 +290,35 @@ fn reset_descendants(n: &mut NodeMut<BehaveNode>) {
     n.for_each_descendant(|node| node.value().reset());
 }
 
+/// The result of ticking a node (and its descendants) or a whole tree.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) struct TickOutcome {
+    /// The status of the ticked node.
+    pub(crate) status: BehaveNodeStatus,
+    /// A looping node (Forever, RepeatUntilFailure) at or below the ticked node completed an
+    /// iteration during this tick, and will restart its child next tick.
+    pub(crate) loop_restarted: bool,
+}
+
+impl From<BehaveNodeStatus> for TickOutcome {
+    fn from(status: BehaveNodeStatus) -> Self {
+        Self {
+            status,
+            loop_restarted: false,
+        }
+    }
+}
+
 fn tick_node(
     n: &mut NodeMut<BehaveNode>,
     commands: &mut Commands,
     tick_ctx: &TickCtx,
-) -> BehaveNodeStatus {
+) -> TickOutcome {
     use NodeKind::*;
     // short circuit nodes that have already got a result
     let reset_needed = match n.value().status {
-        Some(BehaveNodeStatus::Success) => return BehaveNodeStatus::Success,
-        Some(BehaveNodeStatus::Failure) => return BehaveNodeStatus::Failure,
+        Some(BehaveNodeStatus::Success) => return BehaveNodeStatus::Success.into(),
+        Some(BehaveNodeStatus::Failure) => return BehaveNodeStatus::Failure.into(),
         Some(BehaveNodeStatus::PendingReset) => true,
         _ => false,
     };
@@ -307,17 +328,20 @@ fn tick_node(
     }
     let task_node = n.id();
     let BehaveNode { status, kind } = n.value();
-    match kind {
+    let mut loop_restarted = false;
+    let status = match kind {
         Forever => {
             n.value().status = Some(BehaveNodeStatus::Running);
             let mut only_child = n.first_child().expect("Forever nodes must have a child");
             if only_child.has_siblings() {
                 panic!("Forever nodes must have a single child, not multiple children");
             }
-            match tick_node(&mut only_child, commands, tick_ctx) {
+            let child_outcome = tick_node(&mut only_child, commands, tick_ctx);
+            loop_restarted |= child_outcome.loop_restarted;
+            match child_outcome.status {
                 // if our child node completes, reset next tick so we can run it again
                 BehaveNodeStatus::Success | BehaveNodeStatus::Failure => {
-                    tick_ctx.loop_restarted.set(true);
+                    loop_restarted = true;
                     n.value().status = Some(BehaveNodeStatus::PendingReset);
                     BehaveNodeStatus::PendingReset
                 }
@@ -328,11 +352,13 @@ fn tick_node(
         RepeatUntilFailure => {
             let Some(mut only_child) = n.first_child() else {
                 warn!("RepeatUntilFailure with no child, returning success anyway");
-                return BehaveNodeStatus::Success;
+                return BehaveNodeStatus::Success.into();
             };
-            let res = match tick_node(&mut only_child, commands, tick_ctx) {
+            let child_outcome = tick_node(&mut only_child, commands, tick_ctx);
+            loop_restarted |= child_outcome.loop_restarted;
+            let res = match child_outcome.status {
                 BehaveNodeStatus::Success => {
-                    tick_ctx.loop_restarted.set(true);
+                    loop_restarted = true;
                     BehaveNodeStatus::PendingReset
                 }
                 BehaveNodeStatus::Failure => BehaveNodeStatus::Success,
@@ -377,7 +403,9 @@ fn tick_node(
             if only_child.has_siblings() {
                 panic!("Invert nodes must have a single child, not multiple children");
             }
-            let res = match tick_node(&mut only_child, commands, tick_ctx) {
+            let child_outcome = tick_node(&mut only_child, commands, tick_ctx);
+            loop_restarted |= child_outcome.loop_restarted;
+            let res = match child_outcome.status {
                 BehaveNodeStatus::Success => BehaveNodeStatus::Failure, // swapped
                 BehaveNodeStatus::Failure => BehaveNodeStatus::Success, // swapped
                 BehaveNodeStatus::PendingReset => BehaveNodeStatus::Running,
@@ -411,7 +439,7 @@ fn tick_node(
             let elapsed = tick_ctx.elapsed_secs - *start_time;
             if elapsed > *secs_to_wait {
                 *status = Some(BehaveNodeStatus::Success);
-                return BehaveNodeStatus::Success;
+                return BehaveNodeStatus::Success.into();
             }
             BehaveNodeStatus::RunningTimer
         }
@@ -449,12 +477,14 @@ fn tick_node(
         SequenceFlow => {
             let Some(mut child) = n.first_child() else {
                 warn!("SequenceFlow with no children, returning success anyway");
-                return BehaveNodeStatus::Success;
+                return BehaveNodeStatus::Success.into();
             };
 
             let mut final_status;
             loop {
-                match tick_node(&mut child, commands, tick_ctx) {
+                let child_outcome = tick_node(&mut child, commands, tick_ctx);
+                loop_restarted |= child_outcome.loop_restarted;
+                match child_outcome.status {
                     BehaveNodeStatus::Success => {
                         final_status = BehaveNodeStatus::Success;
                         if let Ok(next_child) = child.into_next_sibling() {
@@ -482,12 +512,14 @@ fn tick_node(
         FallbackFlow => {
             let Some(mut child) = n.first_child() else {
                 warn!("FallbackFlow with no children, returning success anyway");
-                return BehaveNodeStatus::Success;
+                return BehaveNodeStatus::Success.into();
             };
 
             let mut final_status;
             loop {
-                match tick_node(&mut child, commands, tick_ctx) {
+                let child_outcome = tick_node(&mut child, commands, tick_ctx);
+                loop_restarted |= child_outcome.loop_restarted;
+                match child_outcome.status {
                     BehaveNodeStatus::Failure => {
                         // a child fails, try the next one, or if no more children, we failed.
                         final_status = BehaveNodeStatus::Failure;
@@ -512,6 +544,10 @@ fn tick_node(
             n.value().status = Some(final_status);
             final_status
         }
+    };
+    TickOutcome {
+        status,
+        loop_restarted,
     }
 }
 

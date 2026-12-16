@@ -778,3 +778,57 @@ fn test_sync_forever_restarts_once_per_frame() {
     }
     assert_eq!(app.world().resource::<Pings>().0, UPDATES);
 }
+
+/// In synchronous mode each tree's loop restarts at most once per frame, even while another tree
+/// still makes progress and keeps the tick loop going.
+#[test]
+fn test_sync_loops_restart_once_per_frame_with_two_trees() {
+    use crate::prelude::*;
+    use bevy::prelude::*;
+
+    #[derive(Clone)]
+    struct PingA;
+    #[derive(Clone)]
+    struct PingB;
+
+    #[derive(Resource, Default)]
+    struct Pings {
+        a: u32,
+        b: u32,
+    }
+
+    fn on_ping_a(t: On<BehaveTrigger<PingA>>, mut pings: ResMut<Pings>, mut commands: Commands) {
+        pings.a += 1;
+        commands.trigger(t.ctx().success());
+    }
+    fn on_ping_b(t: On<BehaveTrigger<PingB>>, mut pings: ResMut<Pings>, mut commands: Commands) {
+        pings.b += 1;
+        commands.trigger(t.ctx().success());
+    }
+
+    const UPDATES: u32 = 10;
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.add_plugins(BehavePlugin::new(Update).with_synchronous());
+    app.init_resource::<Pings>();
+    app.add_observer(on_ping_a);
+    app.add_observer(on_ping_b);
+    app.world_mut().spawn(BehaveTree::new(behave! {
+        Behave::Forever => { Behave::trigger(PingA) }
+    }));
+    app.world_mut().spawn(BehaveTree::new(behave! {
+        Behave::Forever => {
+            Behave::Sequence => {
+                Behave::trigger(PingB),
+                Behave::trigger(PingB),
+            }
+        }
+    }));
+    for _ in 0..UPDATES {
+        app.update();
+    }
+    let pings = app.world().resource::<Pings>();
+    // one iteration per frame each: one PingA, and two PingBs.
+    assert_eq!(pings.a, UPDATES);
+    assert_eq!(pings.b, 2 * UPDATES);
+}
